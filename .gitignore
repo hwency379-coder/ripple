@@ -1,0 +1,5 @@
+# Local development backups; keep them out of the public repository.
+index.pre-*.backup.html
+
+# macOS metadata.
+.DS_Store

@@ -1,0 +1,1222 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+  <meta name="theme-color" content="#0a1028" />
+  <title>回响 · Ripple</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      font-family: "Avenir Next", "PingFang SC", "Noto Sans CJK SC", system-ui, sans-serif;
+      background: #0a1028;
+    }
+
+    * { box-sizing: border-box; }
+
+    html, body {
+      width: 100%;
+      height: 100%;
+      margin: 0;
+      overflow: hidden;
+      background: #0a1028;
+    }
+
+    body { cursor: crosshair; }
+
+    canvas {
+      display: block;
+      width: 100vw;
+      height: 100vh;
+      touch-action: none;
+    }
+
+    #space,
+    #world {
+      position: fixed;
+      inset: 0;
+    }
+
+    #space { z-index: 0; }
+    #world { z-index: 1; }
+
+    .whisper {
+      position: fixed;
+      left: 28px;
+      bottom: 25px;
+      color: rgba(232, 211, 208, 0.52);
+      pointer-events: none;
+      letter-spacing: 0.14em;
+      font-size: 11px;
+      line-height: 1.7;
+      user-select: none;
+      text-shadow: 0 1px 22px rgba(0, 0, 0, 0.7);
+      transition: opacity 1.5s ease;
+    }
+
+    .whisper span {
+      display: block;
+      color: rgba(241, 220, 212, 0.78);
+      font-size: 14px;
+      letter-spacing: 0.28em;
+    }
+
+    .whisper.is-quiet { opacity: 0.08; }
+
+    @media (max-width: 600px) {
+      .whisper { left: 18px; bottom: 17px; }
+    }
+  </style>
+</head>
+<body>
+  <canvas id="space" aria-hidden="true"></canvas>
+  <canvas id="world" aria-label="回响：一个可以孕育生命的抽象空间"></canvas>
+  <div class="whisper" id="whisper"><span>回响</span>点击，或轻轻拖动</div>
+
+  <script>
+    (() => {
+      'use strict';
+
+      const spaceCanvas = document.getElementById('space');
+      const canvas = document.getElementById('world');
+      const ctx = canvas.getContext('2d', { alpha: true });
+      const whisper = document.getElementById('whisper');
+      const fieldCanvas = document.createElement('canvas');
+      const fieldCtx = fieldCanvas.getContext('2d');
+      const ambientCanvas = document.createElement('canvas');
+      const ambientCtx = ambientCanvas.getContext('2d');
+      const backgroundOnly = new URLSearchParams(window.location.search).has('backgroundOnly');
+
+      const TAU = Math.PI * 2;
+      const MAX_AGENTS = 280;
+      const MAX_BLOOMS = 34;
+      const MAX_PARTICLES = 150;
+      const FIELD_SCALE = 8;
+      const AMBIENT_SCALE = 18;
+      const FIELD_DECAY = 0.9925;
+      const palette = {
+        deep: [7, 14, 38],
+        indigo: [27, 31, 79],
+        violet: [76, 61, 132],
+        cyan: [83, 194, 193],
+        rose: [197, 107, 154],
+        gold: [226, 184, 126],
+        mint: [119, 211, 187],
+        milk: [232, 226, 220]
+      };
+
+      let width = 1;
+      let height = 1;
+      let dpr = 1;
+      let fieldWidth = 1;
+      let fieldHeight = 1;
+      let field = new Float32Array(1);
+      let fieldAge = new Float32Array(1);
+      let fieldImage;
+      let ambientWidth = 1;
+      let ambientHeight = 1;
+      let ambientImage;
+      let gl = null;
+      let webglReady = false;
+      let backgroundProgram = null;
+      let membraneProgram = null;
+      let backgroundBuffer = null;
+      let membraneUvBuffer = null;
+      let membraneIndexBuffer = null;
+      let membraneIndexCount = 0;
+      let backgroundPositionLocation = -1;
+      let membraneUvLocation = -1;
+      let backgroundUniforms = {};
+      let membraneUniforms = {};
+      const surfaceTouch = { x: 0.5, y: 0.5, strength: 0, velocity: 0, vx: 0, vy: 0 };
+      const lifeFocus = { x: 0.5, y: 0.5, strength: 0 };
+      let lastTime = performance.now();
+      let elapsed = 0;
+      let frame = 0;
+      let pointer = { x: 0, y: 0, down: false, hasMoved: false, lastSeed: -Infinity };
+      let agents = [];
+      let blooms = [];
+      let particles = [];
+      let motes = [];
+      let echoes = [];
+      let creatorTrail = [];
+      let lastBirth = null;
+      const creatorMote = {
+        x: 0.5,
+        y: 0.5,
+        vx: 0,
+        vy: 0,
+        phase: Math.random() * TAU
+      };
+
+      const clamp = (value, min, max) => Math.max(min, Math.min(max, value));
+      const lerp = (a, b, t) => a + (b - a) * t;
+      const random = (min, max) => min + Math.random() * (max - min);
+      const hash = (n) => {
+        const x = Math.sin(n * 127.1 + 311.7) * 43758.5453123;
+        return x - Math.floor(x);
+      };
+
+      function rgba(color, alpha) {
+        return `rgba(${color[0]},${color[1]},${color[2]},${alpha})`;
+      }
+
+      function mixColor(a, b, amount) {
+        return [
+          lerp(a[0], b[0], amount),
+          lerp(a[1], b[1], amount),
+          lerp(a[2], b[2], amount)
+        ];
+      }
+
+      function spectralColor(x, y, time) {
+        const angle = Math.atan2(y - height * 0.5, x - width * 0.5);
+        const band = (Math.sin(angle * 1.8 + time * 0.08 + x * 0.002) + 1) * 0.5;
+        const distance = Math.hypot(x - width * 0.5, y - height * 0.5) / Math.max(width, height);
+        let color = mixColor(palette.cyan, palette.violet, clamp(distance * 1.35 + band * 0.22, 0, 1));
+        color = mixColor(color, palette.rose, clamp((band - 0.52) * 1.7, 0, 0.62));
+        if (band < 0.18) color = mixColor(color, palette.gold, 0.34);
+        return color;
+      }
+
+      const backgroundVertexSource = `
+        attribute vec2 a_position;
+        varying vec2 v_uv;
+        void main() {
+          v_uv = a_position * 0.5 + 0.5;
+          gl_Position = vec4(a_position, 0.0, 1.0);
+        }
+      `;
+
+      const backgroundFragmentSource = `
+        precision mediump float;
+        uniform float u_time;
+        uniform vec2 u_resolution;
+        varying vec2 v_uv;
+
+        void main() {
+          vec2 uv = v_uv;
+          vec2 p = (uv - 0.5) * vec2(u_resolution.x / u_resolution.y, 1.0);
+          float driftA = sin(p.x * 2.1 + u_time * 0.11 + sin(p.y * 3.2 - u_time * 0.07));
+          float driftB = sin(p.y * 3.0 - u_time * 0.085 + cos(p.x * 2.7 + u_time * 0.05));
+          float cloud = 0.5 + 0.5 * sin(driftA * 2.0 + driftB * 1.6 + u_time * 0.06);
+          float depth = smoothstep(0.0, 1.0, 1.0 - length(p) * 0.52);
+          vec3 deep = vec3(0.018, 0.035, 0.115);
+          vec3 indigo = vec3(0.055, 0.075, 0.23);
+          vec3 violet = vec3(0.13, 0.10, 0.30);
+          vec3 color = mix(deep, indigo, 0.42 + cloud * 0.22);
+          color = mix(color, violet, depth * 0.32 + cloud * 0.08);
+          color += vec3(0.02, 0.035, 0.07) * sin(u_time * 0.13 + p.y * 4.0) * 0.5;
+          gl_FragColor = vec4(max(color, vec3(0.0)), 1.0);
+        }
+      `;
+
+      const membraneVertexSource = `
+        attribute vec2 a_uv;
+        uniform float u_time;
+        uniform float u_layer;
+        uniform vec4 u_touch0;
+        uniform vec4 u_touch1;
+        uniform vec4 u_touch2;
+        uniform vec4 u_touch3;
+        uniform vec2 u_touchVelocity;
+        uniform vec2 u_life;
+        uniform float u_lifeStrength;
+        varying vec2 v_uv;
+        varying vec3 v_normal;
+        varying float v_depth;
+
+        float touchAmount(vec2 uv, vec4 touch) {
+          vec2 d = uv - touch.xy;
+          return exp(-dot(d, d) * 68.0) * touch.z;
+        }
+
+        vec3 surfacePoint(vec2 uv) {
+          float u = uv.x;
+          float v = uv.y;
+          float t = u_time * (0.16 + u_layer * 0.035);
+          float largeFold = sin(u * 4.2 + t + sin(v * 2.8 - t * 0.7)) * 0.18;
+          float crossFold = sin(u * 9.0 - v * 5.0 - t * 0.62) * 0.075;
+          float detailFold = sin(u * 25.0 + v * 17.0 + sin(u * 7.0 - t) * 2.0) * 0.022;
+          float curl = sin((u - 0.5) * 9.0 + (v - 0.5) * 8.0 + t) * 0.06;
+          float center = largeFold + crossFold + curl;
+          float sheetWidth = 1.24 + sin(u * 3.8 - t * 0.74) * 0.18 + sin(v * 5.0 + t * 0.4) * 0.035;
+          float y = center + (v - 0.5) * sheetWidth + detailFold * sin(v * 3.14159265);
+          float x = mix(-1.34, 1.34, u)
+            + sin(v * 3.14159265) * sin(u * 4.4 + t * 0.9) * 0.075
+            + crossFold * 0.2;
+          float z = sin(u * 8.0 + v * 5.0 - t * 0.8) * 0.22
+            + sin(u * 19.0 - v * 13.0 + t * 1.1) * 0.075
+            + sin(v * 31.0 + u * 4.0 - t * 0.5) * 0.025;
+          float touchInfluence = touchAmount(uv, u_touch0)
+            + touchAmount(uv, u_touch1)
+            + touchAmount(uv, u_touch2)
+            + touchAmount(uv, u_touch3);
+          float lifeDistance = distance(uv, u_life);
+          float lifeInfluence = exp(-lifeDistance * lifeDistance * 22.0) * u_lifeStrength;
+          float layerDepth = (u_layer - 1.0) * 0.38;
+          float layerScale = 1.0 - u_layer * 0.055;
+          vec2 drag = u_touchVelocity * touchInfluence * sin(v * 3.14159265);
+          x = x * layerScale + (u_layer - 1.0) * 0.13 + drag.x * 0.22;
+          y = y * layerScale + (u_layer - 1.0) * 0.08 + drag.y * 0.18;
+          z += layerDepth + touchInfluence * 0.52 + lifeInfluence * sin(u * 16.0 - t) * 0.13;
+          y += touchInfluence * sin(v * 3.14159265) * 0.16;
+          y += lifeInfluence * 0.035 * sin(u * 11.0 + t);
+          return vec3(x, y, z);
+        }
+
+        void main() {
+          vec2 uv = a_uv;
+          vec3 point = surfacePoint(uv);
+          float stepU = 0.0022;
+          float stepV = 0.0022;
+          vec3 pointU = surfacePoint(vec2(min(1.0, uv.x + stepU), uv.y));
+          vec3 pointV = surfacePoint(vec2(uv.x, min(1.0, uv.y + stepV)));
+          v_normal = normalize(cross(pointU - point, pointV - point));
+          v_uv = uv;
+          v_depth = point.z;
+          gl_Position = vec4(point.xy, point.z * 0.08, 1.0);
+        }
+      `;
+
+      const membraneFragmentSource = `
+        precision mediump float;
+        uniform float u_time;
+        uniform float u_layer;
+        uniform vec4 u_touch0;
+        uniform vec4 u_touch1;
+        uniform vec4 u_touch2;
+        uniform vec4 u_touch3;
+        uniform vec2 u_life;
+        uniform float u_lifeStrength;
+        varying vec2 v_uv;
+        varying vec3 v_normal;
+        varying float v_depth;
+
+        void main() {
+          vec2 uv = v_uv;
+          vec3 normal = normalize(vec3(v_normal.xy, abs(v_normal.z)));
+          float edge = abs(uv.y - 0.5) * 2.0;
+          float fresnel = pow(edge, 1.45) + pow(1.0 - clamp(normal.z, 0.0, 1.0), 2.0) * 0.85;
+          float fold = 0.5 + 0.5 * sin(uv.x * 30.0 + uv.y * 11.0 - u_time * 0.46 + sin(uv.x * 8.0 + u_time * 0.18) * 2.0);
+          float caustic = smoothstep(0.54, 0.98, 0.5 + 0.5 * sin(uv.x * 18.0 - uv.y * 24.0 + u_time * 0.33 + v_depth * 18.0));
+          float iridescence = 0.5 + 0.5 * sin(uv.x * 7.0 + uv.y * 5.0 + u_time * 0.31 + v_depth * 14.0);
+          float touchInfluence = exp(-distance(uv, u_touch0.xy) * distance(uv, u_touch0.xy) * 68.0) * u_touch0.z
+            + exp(-distance(uv, u_touch1.xy) * distance(uv, u_touch1.xy) * 68.0) * u_touch1.z
+            + exp(-distance(uv, u_touch2.xy) * distance(uv, u_touch2.xy) * 68.0) * u_touch2.z
+            + exp(-distance(uv, u_touch3.xy) * distance(uv, u_touch3.xy) * 68.0) * u_touch3.z;
+          float lifeInfluence = exp(-distance(uv, u_life) * distance(uv, u_life) * 22.0) * u_lifeStrength;
+
+          vec3 cyan = vec3(0.18, 0.76, 0.83);
+          vec3 violet = vec3(0.42, 0.24, 0.78);
+          vec3 rose = vec3(0.92, 0.28, 0.64);
+          vec3 gold = vec3(1.0, 0.72, 0.43);
+          vec3 silver = vec3(0.82, 0.95, 1.0);
+          vec3 color = mix(cyan, violet, smoothstep(0.18, 0.74, iridescence + u_layer * 0.06));
+          color = mix(color, rose, smoothstep(0.62, 0.98, iridescence) * 0.64);
+          color = mix(color, gold, smoothstep(0.76, 1.0, caustic) * 0.38);
+          color = mix(color, silver, fresnel * 0.32 + fold * 0.08);
+          color = mix(color, silver, clamp(touchInfluence, 0.0, 1.0) * 0.34 + lifeInfluence * 0.12);
+          color = mix(color, rose, clamp(touchInfluence, 0.0, 1.0) * 0.18);
+          color *= 0.78 + fold * 0.24 + caustic * 0.18;
+
+          float density = 0.22 + (1.0 - edge) * 0.18 + fold * 0.08;
+          float layerDensity = 0.92 - u_layer * 0.13;
+          float alpha = (density + fresnel * 0.15 + caustic * 0.12 + clamp(touchInfluence, 0.0, 1.0) * 0.16 + lifeInfluence * 0.08)
+            * layerDensity * smoothstep(1.0, 0.84, edge);
+          gl_FragColor = vec4(color, alpha);
+        }
+      `;
+
+      function compileShader(type, source) {
+        const shader = gl.createShader(type);
+        gl.shaderSource(shader, source);
+        gl.compileShader(shader);
+        if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+          console.warn('Ripple shader compile failed:', gl.getShaderInfoLog(shader));
+          gl.deleteShader(shader);
+          return null;
+        }
+        return shader;
+      }
+
+      function createProgram(vertexSource, fragmentSource) {
+        const vertexShader = compileShader(gl.VERTEX_SHADER, vertexSource);
+        const fragmentShader = compileShader(gl.FRAGMENT_SHADER, fragmentSource);
+        if (!vertexShader || !fragmentShader) return null;
+        const program = gl.createProgram();
+        gl.attachShader(program, vertexShader);
+        gl.attachShader(program, fragmentShader);
+        gl.linkProgram(program);
+        if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+          console.warn('Ripple shader link failed:', gl.getProgramInfoLog(program));
+          gl.deleteProgram(program);
+          return null;
+        }
+        return program;
+      }
+
+      function initWebGLSpace() {
+        try {
+          gl = spaceCanvas.getContext('webgl', {
+            alpha: false,
+            antialias: true,
+            premultipliedAlpha: false
+          });
+        } catch (error) {
+          console.warn('Ripple WebGL unavailable:', error);
+          return false;
+        }
+        if (!gl) return false;
+
+        backgroundProgram = createProgram(backgroundVertexSource, backgroundFragmentSource);
+        membraneProgram = createProgram(membraneVertexSource, membraneFragmentSource);
+        if (!backgroundProgram || !membraneProgram) return false;
+
+        backgroundPositionLocation = gl.getAttribLocation(backgroundProgram, 'a_position');
+        backgroundUniforms.time = gl.getUniformLocation(backgroundProgram, 'u_time');
+        backgroundUniforms.resolution = gl.getUniformLocation(backgroundProgram, 'u_resolution');
+        membraneUvLocation = gl.getAttribLocation(membraneProgram, 'a_uv');
+        membraneUniforms.time = gl.getUniformLocation(membraneProgram, 'u_time');
+        membraneUniforms.layer = gl.getUniformLocation(membraneProgram, 'u_layer');
+        membraneUniforms.touch0 = gl.getUniformLocation(membraneProgram, 'u_touch0');
+        membraneUniforms.touch1 = gl.getUniformLocation(membraneProgram, 'u_touch1');
+        membraneUniforms.touch2 = gl.getUniformLocation(membraneProgram, 'u_touch2');
+        membraneUniforms.touch3 = gl.getUniformLocation(membraneProgram, 'u_touch3');
+        membraneUniforms.touchVelocity = gl.getUniformLocation(membraneProgram, 'u_touchVelocity');
+        membraneUniforms.life = gl.getUniformLocation(membraneProgram, 'u_life');
+        membraneUniforms.lifeStrength = gl.getUniformLocation(membraneProgram, 'u_lifeStrength');
+
+        backgroundBuffer = gl.createBuffer();
+        gl.bindBuffer(gl.ARRAY_BUFFER, backgroundBuffer);
+        gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([
+          -1, -1, 1, -1, -1, 1, 1, 1
+        ]), gl.STATIC_DRAW);
+
+        const gridX = 96;
+        const gridY = 42;
+        const vertices = [];
+        const indices = [];
+        for (let y = 0; y <= gridY; y += 1) {
+          for (let x = 0; x <= gridX; x += 1) {
+            vertices.push(x / gridX, y / gridY);
+          }
+        }
+        for (let y = 0; y < gridY; y += 1) {
+          for (let x = 0; x < gridX; x += 1) {
+            const row = gridX + 1;
+            const a = y * row + x;
+            const b = a + 1;
+            const c = a + row;
+            const d = c + 1;
+            indices.push(a, c, b, b, c, d);
+          }
+        }
+        membraneIndexCount = indices.length;
+        membraneUvBuffer = gl.createBuffer();
+        gl.bindBuffer(gl.ARRAY_BUFFER, membraneUvBuffer);
+        gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(vertices), gl.STATIC_DRAW);
+        membraneIndexBuffer = gl.createBuffer();
+        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, membraneIndexBuffer);
+        gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint16Array(indices), gl.STATIC_DRAW);
+
+        gl.disable(gl.DEPTH_TEST);
+        gl.enable(gl.BLEND);
+        gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+        webglReady = true;
+        return true;
+      }
+
+      function updateLifeFocus(dt) {
+        if (!agents.length) {
+          lifeFocus.strength *= Math.pow(0.9, dt * 60);
+          return;
+        }
+        let total = 0;
+        let sumX = 0;
+        let sumY = 0;
+        for (const agent of agents) {
+          const weight = clamp(1 - agent.age / agent.life, 0.08, 1);
+          total += weight;
+          sumX += agent.x * weight;
+          sumY += agent.y * weight;
+        }
+        lifeFocus.x = clamp((sumX / total) / Math.max(width, 1), 0, 1);
+        lifeFocus.y = 1 - clamp((sumY / total) / Math.max(height, 1), 0, 1);
+        lifeFocus.strength = lerp(lifeFocus.strength, clamp(agents.length / 125, 0.12, 0.7), dt * 2.4);
+      }
+
+      function updateSurfaceTouch(dt) {
+        const targetX = clamp(pointer.x / Math.max(width, 1), 0, 1);
+        const targetY = 1 - clamp(pointer.y / Math.max(height, 1), 0, 1);
+        if (pointer.down) {
+          const dx = (targetX - surfaceTouch.x) / Math.max(dt, 0.001);
+          const dy = (targetY - surfaceTouch.y) / Math.max(dt, 0.001);
+          surfaceTouch.x = lerp(surfaceTouch.x, targetX, clamp(dt * 14, 0, 1));
+          surfaceTouch.y = lerp(surfaceTouch.y, targetY, clamp(dt * 14, 0, 1));
+          surfaceTouch.strength = Math.max(surfaceTouch.strength, 0.72);
+          surfaceTouch.vx = lerp(surfaceTouch.vx, clamp(dx * 0.12, -1, 1), dt * 9);
+          surfaceTouch.vy = lerp(surfaceTouch.vy, clamp(dy * 0.12, -1, 1), dt * 9);
+        } else {
+          surfaceTouch.strength *= Math.pow(0.9, dt * 60);
+          surfaceTouch.vx *= Math.pow(0.82, dt * 60);
+          surfaceTouch.vy *= Math.pow(0.82, dt * 60);
+        }
+        surfaceTouch.velocity = lerp(surfaceTouch.velocity, pointer.down ? 1 : 0, dt * 8);
+      }
+
+      function renderWebGLSpace() {
+        if (!webglReady) return;
+        gl.viewport(0, 0, spaceCanvas.width, spaceCanvas.height);
+        gl.clearColor(0.012, 0.022, 0.075, 1);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+
+        gl.useProgram(backgroundProgram);
+        gl.bindBuffer(gl.ARRAY_BUFFER, backgroundBuffer);
+        gl.enableVertexAttribArray(backgroundPositionLocation);
+        gl.vertexAttribPointer(backgroundPositionLocation, 2, gl.FLOAT, false, 0, 0);
+        gl.uniform1f(backgroundUniforms.time, elapsed);
+        gl.uniform2f(backgroundUniforms.resolution, spaceCanvas.width, spaceCanvas.height);
+        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+
+        gl.useProgram(membraneProgram);
+        gl.bindBuffer(gl.ARRAY_BUFFER, membraneUvBuffer);
+        gl.enableVertexAttribArray(membraneUvLocation);
+        gl.vertexAttribPointer(membraneUvLocation, 2, gl.FLOAT, false, 0, 0);
+        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, membraneIndexBuffer);
+        gl.uniform1f(membraneUniforms.time, elapsed);
+        const recentTouches = echoes.slice(-3);
+        const touchData = [
+          [surfaceTouch.x, surfaceTouch.y, surfaceTouch.strength, 0],
+          ...recentTouches.map((echo) => [
+            clamp(echo.x / Math.max(width, 1), 0, 1),
+            1 - clamp(echo.y / Math.max(height, 1), 0, 1),
+            clamp(echo.strength * (1 - echo.age / echo.life), 0, 0.9),
+            echo.age / echo.life
+          ])
+        ];
+        while (touchData.length < 4) touchData.push([0.5, 0.5, 0, 1]);
+        gl.uniform4f(membraneUniforms.touch0, touchData[0][0], touchData[0][1], touchData[0][2], touchData[0][3]);
+        gl.uniform4f(membraneUniforms.touch1, touchData[1][0], touchData[1][1], touchData[1][2], touchData[1][3]);
+        gl.uniform4f(membraneUniforms.touch2, touchData[2][0], touchData[2][1], touchData[2][2], touchData[2][3]);
+        gl.uniform4f(membraneUniforms.touch3, touchData[3][0], touchData[3][1], touchData[3][2], touchData[3][3]);
+        gl.uniform2f(membraneUniforms.touchVelocity, surfaceTouch.vx, surfaceTouch.vy);
+        gl.uniform2f(membraneUniforms.life, lifeFocus.x, lifeFocus.y);
+        gl.uniform1f(membraneUniforms.lifeStrength, lifeFocus.strength);
+        for (let layer = 0; layer < 3; layer += 1) {
+          gl.uniform1f(membraneUniforms.layer, layer);
+          gl.drawElements(gl.TRIANGLES, membraneIndexCount, gl.UNSIGNED_SHORT, 0);
+        }
+      }
+
+      function resize() {
+        dpr = Math.min(window.devicePixelRatio || 1, 2);
+        width = window.innerWidth;
+        height = window.innerHeight;
+        spaceCanvas.width = Math.floor(width * dpr);
+        spaceCanvas.height = Math.floor(height * dpr);
+        canvas.width = Math.floor(width * dpr);
+        canvas.height = Math.floor(height * dpr);
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        ctx.imageSmoothingEnabled = true;
+
+        const nextFieldWidth = Math.max(96, Math.ceil(width / FIELD_SCALE));
+        const nextFieldHeight = Math.max(64, Math.ceil(height / FIELD_SCALE));
+        fieldWidth = nextFieldWidth;
+        fieldHeight = nextFieldHeight;
+        field = new Float32Array(fieldWidth * fieldHeight);
+        fieldAge = new Float32Array(field.length);
+        fieldCanvas.width = fieldWidth;
+        fieldCanvas.height = fieldHeight;
+        fieldImage = fieldCtx.createImageData(fieldWidth, fieldHeight);
+
+        ambientWidth = Math.max(64, Math.ceil(width / AMBIENT_SCALE));
+        ambientHeight = Math.max(40, Math.ceil(height / AMBIENT_SCALE));
+        ambientCanvas.width = ambientWidth;
+        ambientCanvas.height = ambientHeight;
+        ambientImage = ambientCtx.createImageData(ambientWidth, ambientHeight);
+
+        if (creatorMote.x <= 1 || creatorMote.y <= 1) {
+          creatorMote.x = width * 0.5;
+          creatorMote.y = height * 0.48;
+        }
+        if (webglReady) gl.viewport(0, 0, spaceCanvas.width, spaceCanvas.height);
+
+        for (const agent of agents) {
+          agent.x = clamp(agent.x, 2, width - 2);
+          agent.y = clamp(agent.y, 2, height - 2);
+        }
+      }
+
+      function createParticles() {
+        particles = [];
+        for (let i = 0; i < MAX_PARTICLES; i += 1) {
+          const depth = Math.pow(Math.random(), 1.8);
+          particles.push({
+            x: Math.random() * width,
+            y: Math.random() * height,
+            depth,
+            radius: lerp(0.25, 1.45, depth),
+            alpha: lerp(0.08, 0.42, depth),
+            drift: random(0.05, 0.28),
+            phase: Math.random() * TAU,
+            hue: Math.random()
+          });
+        }
+        motes = [];
+        for (let i = 0; i < 9; i += 1) {
+          motes.push({
+            x: Math.random() * width,
+            y: Math.random() * height,
+            size: random(90, 260),
+            phase: Math.random() * TAU,
+            speed: random(0.05, 0.16),
+            color: i % 3
+          });
+        }
+      }
+
+      function fieldIndex(x, y) {
+        return y * fieldWidth + x;
+      }
+
+      function sampleField(x, y) {
+        const fx = clamp(x / FIELD_SCALE, 0, fieldWidth - 1.001);
+        const fy = clamp(y / FIELD_SCALE, 0, fieldHeight - 1.001);
+        const x0 = fx | 0;
+        const y0 = fy | 0;
+        const x1 = Math.min(x0 + 1, fieldWidth - 1);
+        const y1 = Math.min(y0 + 1, fieldHeight - 1);
+        const tx = fx - x0;
+        const ty = fy - y0;
+        const a = lerp(field[fieldIndex(x0, y0)], field[fieldIndex(x1, y0)], tx);
+        const b = lerp(field[fieldIndex(x0, y1)], field[fieldIndex(x1, y1)], tx);
+        return lerp(a, b, ty);
+      }
+
+      function deposit(x, y, amount) {
+        const fx = Math.floor(x / FIELD_SCALE);
+        const fy = Math.floor(y / FIELD_SCALE);
+        if (fx < 1 || fy < 1 || fx >= fieldWidth - 1 || fy >= fieldHeight - 1) return;
+        const center = fieldIndex(fx, fy);
+        field[center] = Math.min(1.8, field[center] + amount);
+        field[center - 1] = Math.min(1.8, field[center - 1] + amount * 0.28);
+        field[center + 1] = Math.min(1.8, field[center + 1] + amount * 0.28);
+        field[center - fieldWidth] = Math.min(1.8, field[center - fieldWidth] + amount * 0.28);
+        field[center + fieldWidth] = Math.min(1.8, field[center + fieldWidth] + amount * 0.28);
+      }
+
+      function spawnSeed(x, y) {
+        if (agents.length >= MAX_AGENTS) {
+          agents.splice(0, Math.min(16, agents.length - MAX_AGENTS + 16));
+        }
+
+        const available = MAX_AGENTS - agents.length;
+        const count = Math.min(14 + Math.floor(Math.random() * 8), available);
+        const bloom = {
+          x, y,
+          age: 0,
+          life: random(5.5, 9.5),
+          size: random(16, 25),
+          pulse: Math.random() * TAU,
+          tone: Math.random()
+        };
+        blooms.push(bloom);
+        if (blooms.length > MAX_BLOOMS) blooms.shift();
+        echoes.push({ x, y, age: 0, life: 4.2, strength: 1, radius: 30 + Math.random() * 16 });
+        if (echoes.length > 18) echoes.shift();
+        lastBirth = { x, y, age: 0 };
+        surfaceTouch.x = clamp(x / Math.max(width, 1), 0, 1);
+        surfaceTouch.y = 1 - clamp(y / Math.max(height, 1), 0, 1);
+        surfaceTouch.strength = Math.max(surfaceTouch.strength, 0.9);
+        deposit(x, y, 0.65);
+
+        for (let i = 0; i < count; i += 1) {
+          const angle = (i / count) * TAU + random(-0.35, 0.35);
+          const radius = random(2, 8);
+          agents.push({
+            x: x + Math.cos(angle) * radius,
+            y: y + Math.sin(angle) * radius,
+            angle: angle + Math.PI + random(-0.7, 0.7),
+            speed: random(0.26, 0.62),
+            age: random(0, 1.2),
+            life: random(14, 29),
+            sensor: random(12, 20),
+            wiggle: random(0.002, 0.012),
+            phase: Math.random() * TAU,
+            bornAt: elapsed
+          });
+        }
+        whisper.classList.add('is-quiet');
+      }
+
+      function updateField(dt) {
+        const damping = Math.pow(FIELD_DECAY, dt * 60);
+        for (let i = 0; i < field.length; i += 1) {
+          field[i] *= damping;
+          fieldAge[i] += dt;
+        }
+      }
+
+      function sense(agent, offset) {
+        return sampleField(
+          agent.x + Math.cos(agent.angle + offset) * agent.sensor,
+          agent.y + Math.sin(agent.angle + offset) * agent.sensor
+        );
+      }
+
+      function updateAgents(dt) {
+        const nextAgents = [];
+        for (const agent of agents) {
+          agent.age += dt;
+          if (agent.age > agent.life) continue;
+
+          // Three-point chemotaxis: the direction comes from the trail field,
+          // never from the current pointer position.
+          const front = sense(agent, 0);
+          const left = sense(agent, -0.55);
+          const right = sense(agent, 0.55);
+          let steer = (right - left) * 0.11;
+          if (front < Math.min(left, right) + 0.012) {
+            steer += (Math.random() < 0.5 ? -1 : 1) * random(0.025, 0.12);
+          }
+          steer += Math.sin(elapsed * agent.wiggle + agent.phase) * 0.018;
+          steer += (Math.random() - 0.5) * 0.045;
+          agent.angle += steer;
+
+          const local = sampleField(agent.x, agent.y);
+          const speed = agent.speed * (0.82 + Math.min(local, 0.9) * 0.22);
+          agent.x += Math.cos(agent.angle) * speed * dt * 60;
+          agent.y += Math.sin(agent.angle) * speed * dt * 60;
+
+          const margin = 24;
+          if (agent.x < margin || agent.x > width - margin) {
+            agent.angle = Math.PI - agent.angle + random(-0.18, 0.18);
+            agent.x = clamp(agent.x, 2, width - 2);
+          }
+          if (agent.y < margin || agent.y > height - margin) {
+            agent.angle = -agent.angle + random(-0.18, 0.18);
+            agent.y = clamp(agent.y, 2, height - 2);
+          }
+
+          deposit(agent.x, agent.y, 0.014 + (1 - agent.age / agent.life) * 0.012);
+          nextAgents.push(agent);
+        }
+        agents = nextAgents;
+      }
+
+      function updateBlooms(dt) {
+        blooms = blooms.filter((bloom) => {
+          bloom.age += dt;
+          return bloom.age < bloom.life;
+        });
+      }
+
+      function updateEchoes(dt) {
+        echoes = echoes.filter((echo) => {
+          echo.age += dt;
+          echo.radius += dt * 22;
+          echo.strength *= Math.pow(0.985, dt * 60);
+          return echo.age < echo.life;
+        });
+        if (lastBirth) lastBirth.age += dt;
+      }
+
+      function echoInfluence(x, y) {
+        let pushX = 0;
+        let pushY = 0;
+        let energy = 0;
+        for (const echo of echoes) {
+          const dx = x - echo.x;
+          const dy = y - echo.y;
+          const distance = Math.hypot(dx, dy);
+          const radius = echo.radius * 5.4;
+          if (distance >= radius) continue;
+          const falloff = 1 - distance / radius;
+          const force = falloff * falloff * echo.strength;
+          pushX += (dx / (distance + 1)) * force * 9;
+          pushY += (dy / (distance + 1)) * force * 9;
+          energy += force;
+        }
+        return { x: pushX, y: pushY, energy: clamp(energy, 0, 1.3) };
+      }
+
+      function updateCreatorMote(dt) {
+        const targetX = lastBirth && lastBirth.age < 8
+          ? lastBirth.x + Math.sin(elapsed * 0.31 + creatorMote.phase) * width * 0.12
+          : width * (0.5 + Math.sin(elapsed * 0.09 + creatorMote.phase) * 0.22);
+        const targetY = lastBirth && lastBirth.age < 8
+          ? lastBirth.y + Math.cos(elapsed * 0.27 + creatorMote.phase) * height * 0.1
+          : height * (0.48 + Math.cos(elapsed * 0.071 + creatorMote.phase) * 0.18);
+        creatorMote.vx += (targetX - creatorMote.x) * dt * 0.22;
+        creatorMote.vy += (targetY - creatorMote.y) * dt * 0.22;
+        creatorMote.vx *= Math.pow(0.94, dt * 60);
+        creatorMote.vy *= Math.pow(0.94, dt * 60);
+        creatorMote.x += creatorMote.vx * dt * 60;
+        creatorMote.y += creatorMote.vy * dt * 60;
+        creatorTrail.push({ x: creatorMote.x, y: creatorMote.y, age: 0 });
+        if (creatorTrail.length > 36) creatorTrail.shift();
+        for (const point of creatorTrail) point.age += dt;
+      }
+
+      function breathAt(nx, ny, time) {
+        const regionalPhase = nx * 4.8 + ny * 3.7 + Math.sin(nx * 5.1 - ny * 2.4) * 0.8;
+        return 0.5
+          + 0.24 * Math.sin(time * 0.18 + regionalPhase)
+          + 0.16 * Math.sin(time * 0.097 - ny * 7.1 + nx * 2.2)
+          + 0.08 * Math.sin(time * 0.043 + (nx + ny) * 11.0);
+      }
+
+      function updateAmbientField() {
+        const data = ambientImage.data;
+        const time = elapsed;
+        for (let y = 0; y < ambientHeight; y += 1) {
+          const ny = y / (ambientHeight - 1);
+          for (let x = 0; x < ambientWidth; x += 1) {
+            const nx = x / (ambientWidth - 1);
+            // Domain-warped sine fields act as a cheap, continuously moving noise field.
+            // Each channel has a different drift, so the room does not behave like one moving gradient.
+            const warpX = nx * 4.6
+              + Math.sin(ny * 6.0 + time * 0.16) * 0.62
+              + Math.sin((nx + ny) * 3.1 - time * 0.067) * 0.28
+              - time * 0.026;
+            const warpY = ny * 3.8
+              + Math.cos(nx * 5.4 - time * 0.13) * 0.58
+              + Math.sin((ny - nx) * 4.2 + time * 0.052) * 0.34
+              + time * 0.018;
+            const waveA = 0.5 + 0.5 * Math.sin(warpX * 1.72 + Math.sin(warpY * 1.22 + time * 0.095));
+            const waveB = 0.5 + 0.5 * Math.sin(warpY * 2.15 - Math.cos(warpX * 0.86 - time * 0.082));
+            const eddy = 0.5 + 0.5 * Math.sin((warpX + warpY) * 1.14 + time * 0.12);
+            const localBreath = clamp(breathAt(nx, ny, time), 0, 1);
+            const flow = clamp(waveA * 0.48 + waveB * 0.34 + eddy * 0.18, 0, 1);
+            const lifeGlow = clamp(sampleField(nx * width, ny * height) * 0.72, 0, 0.65);
+
+            let color = mixColor(palette.deep, palette.indigo, 0.34 + flow * 0.34);
+            color = mixColor(color, palette.violet, clamp(waveB * 0.8 - 0.18, 0, 0.62));
+            color = mixColor(color, palette.cyan, clamp((waveA - 0.42) * 0.78, 0, 0.44));
+            color = mixColor(color, palette.rose, clamp((eddy - 0.62) * 0.92, 0, 0.34));
+            color = mixColor(color, palette.rose, lifeGlow * 0.22);
+            if (waveA < 0.22 && waveB > 0.58) color = mixColor(color, palette.gold, 0.26);
+
+            const illumination = clamp(0.22 + flow * 0.46 + localBreath * 0.23 + lifeGlow, 0, 1);
+            const p = (y * ambientWidth + x) * 4;
+            data[p] = clamp(color[0] * (0.72 + illumination * 0.26), 0, 255);
+            data[p + 1] = clamp(color[1] * (0.72 + illumination * 0.26), 0, 255);
+            data[p + 2] = clamp(color[2] * (0.78 + illumination * 0.3), 0, 255);
+            data[p + 3] = 78 + illumination * 112;
+          }
+        }
+        ambientCtx.putImageData(ambientImage, 0, 0);
+      }
+
+      function paintAmbientField() {
+        updateAmbientField();
+        ctx.save();
+        ctx.globalCompositeOperation = 'screen';
+        ctx.globalAlpha = 0.76;
+        ctx.filter = 'none';
+        ctx.drawImage(ambientCanvas, 0, 0, width, height);
+        ctx.globalAlpha = 0.24;
+        ctx.filter = 'blur(14px)';
+        ctx.drawImage(ambientCanvas, 0, 0, width, height);
+        ctx.restore();
+
+        // Moving caustic pools make the flow legible at normal viewing distance.
+        ctx.save();
+        ctx.globalCompositeOperation = 'screen';
+        for (let i = 0; i < 5; i += 1) {
+          const phase = i * 1.91;
+          const x = width * (0.13 + i * 0.19)
+            + Math.sin(elapsed * (0.095 + i * 0.009) + phase) * width * 0.11;
+          const y = height * (0.23 + (i % 3) * 0.28)
+            + Math.cos(elapsed * (0.073 + i * 0.012) - phase) * height * 0.12;
+          const radius = Math.min(width, height) * (0.13 + (i % 2) * 0.05);
+          const color = [palette.cyan, palette.violet, palette.rose, palette.gold, palette.mint][i];
+          const glow = ctx.createRadialGradient(x, y, 0, x, y, radius);
+          glow.addColorStop(0, rgba(color, 0.13));
+          glow.addColorStop(0.24, rgba(color, 0.065));
+          glow.addColorStop(0.68, rgba(color, 0.018));
+          glow.addColorStop(1, 'rgba(0,0,0,0)');
+          ctx.translate(x, y);
+          ctx.rotate(Math.sin(elapsed * 0.08 + phase) * 0.7);
+          ctx.scale(1.5 + Math.sin(elapsed * 0.11 + phase) * 0.18, 0.62);
+          ctx.translate(-x, -y);
+          ctx.fillStyle = glow;
+          ctx.beginPath();
+          ctx.ellipse(x, y, radius, radius, 0, 0, TAU);
+          ctx.fill();
+          ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        }
+        ctx.restore();
+      }
+
+      function drawMembrane(cx, cy, rx, ry, phase, rotation, alpha) {
+        const points = 30;
+        const touch = echoInfluence(cx, cy);
+        const lifeLight = clamp(sampleField(cx, cy) * 0.35, 0, 0.25);
+        const scale = 1 + Math.sin(elapsed * 0.11 + phase) * 0.075
+          + Math.sin(elapsed * 0.047 + phase * 2.1) * 0.045
+          + touch.energy * 0.045;
+        const gradient = ctx.createRadialGradient(cx - rx * 0.32, cy - ry * 0.34, 0, cx, cy, Math.max(rx, ry));
+        gradient.addColorStop(0, rgba(palette.cyan, alpha * (0.42 + lifeLight)));
+        gradient.addColorStop(0.28, rgba(palette.violet, alpha * 0.3));
+        gradient.addColorStop(0.66, rgba(palette.rose, alpha * 0.18));
+        gradient.addColorStop(0.86, rgba(palette.gold, alpha * 0.08));
+        gradient.addColorStop(1, 'rgba(20,20,65,0)');
+        ctx.save();
+        ctx.translate(cx, cy);
+        ctx.rotate(rotation);
+        ctx.translate(-cx, -cy);
+        ctx.beginPath();
+        for (let i = 0; i <= points; i += 1) {
+          const angle = (i / points) * TAU;
+          const wobble = 1 + Math.sin(angle * 3 + elapsed * 0.13 + phase) * 0.085 + Math.sin(angle * 7 - elapsed * 0.071) * 0.045;
+          const fold = Math.sin(angle * 2.0 + elapsed * 0.16 + phase) * (3 + touch.energy * 15);
+          const x = cx + Math.cos(angle) * rx * scale * wobble + touch.x * (0.18 + Math.sin(angle * 2.5) * 0.06) + Math.cos(angle) * fold;
+          const y = cy + Math.sin(angle) * ry * scale * wobble + touch.y * (0.18 + Math.cos(angle * 2.2) * 0.06) + Math.sin(angle) * fold;
+          if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+        }
+        ctx.closePath();
+        ctx.fillStyle = gradient;
+        ctx.fill();
+        const inner = ctx.createLinearGradient(cx - rx, cy - ry, cx + rx, cy + ry);
+        inner.addColorStop(0, rgba(palette.milk, alpha * 0.08));
+        inner.addColorStop(0.24, rgba(palette.cyan, alpha * 0.18));
+        inner.addColorStop(0.52, rgba(palette.rose, alpha * 0.12));
+        inner.addColorStop(0.78, rgba(palette.violet, alpha * 0.2));
+        inner.addColorStop(1, rgba(palette.gold, alpha * 0.06));
+        ctx.globalAlpha = 0.72 + touch.energy * 0.12;
+        ctx.fillStyle = inner;
+        ctx.fill();
+        ctx.globalAlpha = 1;
+        const edge = ctx.createLinearGradient(cx - rx, cy - ry, cx + rx, cy + ry);
+        edge.addColorStop(0, rgba(palette.cyan, alpha * 0.42));
+        edge.addColorStop(0.36, rgba(palette.violet, alpha * 0.48));
+        edge.addColorStop(0.66, rgba(palette.rose, alpha * 0.36));
+        edge.addColorStop(1, rgba(palette.gold, alpha * 0.3));
+        ctx.strokeStyle = edge;
+        ctx.lineWidth = 1.7;
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      function drawRibbon(phase, baseY, amplitude, thickness, colorA, colorB, alpha) {
+        const segments = 44;
+        const top = [];
+        const bottom = [];
+        for (let i = 0; i <= segments; i += 1) {
+          const t = i / segments;
+          const x = lerp(-width * 0.14, width * 1.14, t);
+          const flow = Math.sin(t * TAU * 1.45 + elapsed * 0.12 + phase) * amplitude;
+          const fold = Math.sin(t * TAU * 3.2 - elapsed * 0.073 + phase * 1.7) * amplitude * 0.24;
+          const breath = Math.sin(elapsed * 0.17 + t * 5.3 + phase) * thickness * 0.08;
+          const touch = echoInfluence(x, baseY + flow).y * 0.55;
+          const y = baseY + flow + fold + touch;
+          const localThickness = thickness * (0.72 + 0.18 * Math.sin(t * TAU * 1.15 + elapsed * 0.09 + phase) + breath / Math.max(thickness, 1));
+          top.push({ x, y: y - localThickness * 0.5 });
+          bottom.push({ x, y: y + localThickness * 0.5 });
+        }
+
+        const gradient = ctx.createLinearGradient(0, baseY - amplitude, width, baseY + amplitude);
+        gradient.addColorStop(0, rgba(colorA, alpha * 0.14));
+        gradient.addColorStop(0.26, rgba(palette.milk, alpha * 0.13));
+        gradient.addColorStop(0.48, rgba(colorB, alpha * 0.23));
+        gradient.addColorStop(0.7, rgba(colorA, alpha * 0.09));
+        gradient.addColorStop(1, rgba(palette.violet, alpha * 0.05));
+        ctx.beginPath();
+        ctx.moveTo(top[0].x, top[0].y);
+        for (const point of top.slice(1)) ctx.lineTo(point.x, point.y);
+        for (let i = bottom.length - 1; i >= 0; i -= 1) ctx.lineTo(bottom[i].x, bottom[i].y);
+        ctx.closePath();
+        ctx.fillStyle = gradient;
+        ctx.fill();
+
+        // A second, narrower color pass gives the sheet a folded, translucent thickness.
+        const inner = ctx.createLinearGradient(0, baseY - thickness, width, baseY + thickness);
+        inner.addColorStop(0, rgba(palette.cyan, alpha * 0.06));
+        inner.addColorStop(0.36, rgba(palette.rose, alpha * 0.11));
+        inner.addColorStop(0.54, rgba(palette.milk, alpha * 0.1));
+        inner.addColorStop(1, rgba(colorB, alpha * 0.05));
+        ctx.globalAlpha = 0.72;
+        ctx.fillStyle = inner;
+        ctx.fill();
+        ctx.globalAlpha = 1;
+      }
+
+      function paintBackground() {
+        const breath = 0.5 + 0.5 * Math.sin(elapsed * 0.17 + Math.sin(elapsed * 0.037) * 1.3) * 0.8
+          + Math.sin(elapsed * 0.053 + 1.8) * 0.12;
+        const pulse = clamp(breath, 0.1, 0.95);
+        const hueDrift = Math.sin(elapsed * 0.043) * 0.5 + 0.5;
+
+        const background = ctx.createLinearGradient(0, 0, width, height);
+        background.addColorStop(0, rgba(palette.deep, 1));
+        background.addColorStop(0.43, rgba(mixColor(palette.deep, palette.indigo, 0.62), 1));
+        background.addColorStop(1, rgba([9, 23, 58], 1));
+        ctx.fillStyle = background;
+        ctx.fillRect(0, 0, width, height);
+
+        // This is the living medium: a new warped field is generated every frame.
+        paintAmbientField();
+
+        ctx.save();
+        ctx.globalCompositeOperation = 'screen';
+        drawRibbon(0.2, height * 0.29, height * 0.075, height * 0.22, palette.cyan, palette.violet, 0.72);
+        drawRibbon(2.1, height * 0.56, height * 0.105, height * 0.18, palette.rose, palette.cyan, 0.66);
+        drawRibbon(4.35, height * 0.78, height * 0.06, height * 0.16, palette.violet, palette.gold, 0.54);
+        ctx.restore();
+
+        // Translucent membranes breathe at different phases, so the space never feels mechanical.
+        ctx.save();
+        ctx.globalCompositeOperation = 'screen';
+        drawMembrane(
+          width * (0.5 + Math.sin(elapsed * 0.061) * 0.026),
+          height * (0.48 + Math.cos(elapsed * 0.047) * 0.028),
+          width * (0.46 + Math.sin(elapsed * 0.073) * 0.025),
+          height * (0.37 + Math.cos(elapsed * 0.052) * 0.021),
+          0.4, -0.15, 0.46 + pulse * 0.13
+        );
+        drawMembrane(
+          width * (0.44 + Math.cos(elapsed * 0.052) * 0.04),
+          height * (0.55 + Math.sin(elapsed * 0.066) * 0.035),
+          width * (0.34 + Math.sin(elapsed * 0.083) * 0.02),
+          height * (0.3 + Math.cos(elapsed * 0.058) * 0.022),
+          2.8, 0.28, 0.31 + pulse * 0.1
+        );
+        drawMembrane(
+          width * (0.68 + Math.sin(elapsed * 0.043) * 0.045),
+          height * (0.39 + Math.cos(elapsed * 0.076) * 0.035),
+          width * (0.25 + Math.cos(elapsed * 0.06) * 0.02),
+          height * (0.2 + Math.sin(elapsed * 0.049) * 0.018),
+          5.1, -0.34, 0.23 + pulse * 0.08
+        );
+        ctx.restore();
+        ctx.save();
+        ctx.globalCompositeOperation = 'screen';
+        for (const mote of motes) {
+          const swayX = Math.sin(elapsed * mote.speed + mote.phase) * width * 0.08;
+          const swayY = Math.cos(elapsed * mote.speed * 0.73 + mote.phase) * height * 0.06;
+          const x = mote.x + swayX;
+          const y = mote.y + swayY;
+          const pulseMote = 0.65 + 0.35 * Math.sin(elapsed * 0.22 + mote.phase);
+          const colors = [palette.violet, palette.rose, palette.cyan];
+          const c = colors[mote.color];
+          const gradient = ctx.createRadialGradient(x, y, 0, x, y, mote.size * (1 + pulse * 0.14));
+          gradient.addColorStop(0, rgba(c, 0.055 * pulseMote));
+          gradient.addColorStop(0.5, rgba(c, 0.018 * pulseMote));
+          gradient.addColorStop(1, 'rgba(0,0,0,0)');
+          ctx.fillStyle = gradient;
+          ctx.fillRect(x - mote.size, y - mote.size, mote.size * 2, mote.size * 2);
+        }
+        ctx.restore();
+
+        // Depth particles remain quiet so the life network stays primary.
+        ctx.save();
+        for (const particle of particles) {
+          particle.y -= particle.drift * (0.55 + particle.depth) * (1 / 60);
+          particle.x += Math.sin(elapsed * 0.11 + particle.phase) * particle.depth * 0.008;
+          if (particle.y < -4) particle.y = height + 4;
+          const twinkle = 0.72 + 0.28 * Math.sin(elapsed * (0.35 + particle.depth) + particle.phase);
+          const colorBand = (particle.hue + elapsed * 0.004) % 1;
+          const c = colorBand < 0.32 ? palette.cyan : colorBand < 0.67 ? palette.milk : palette.gold;
+          ctx.fillStyle = rgba(c, particle.alpha * twinkle * (0.58 + hueDrift * 0.2));
+          ctx.beginPath();
+          ctx.arc(particle.x, particle.y, particle.radius, 0, TAU);
+          ctx.fill();
+        }
+        ctx.restore();
+      }
+
+      // P0 foreground: the WebGL canvas owns the space and membrane.
+      // The existing 2D canvas remains a transparent life/interaction layer.
+      function paintOverlay() {
+        ctx.clearRect(0, 0, width, height);
+        if (!webglReady) {
+          const fallback = ctx.createLinearGradient(0, 0, width, height);
+          fallback.addColorStop(0, rgba(palette.deep, 1));
+          fallback.addColorStop(0.5, rgba(palette.indigo, 1));
+          fallback.addColorStop(1, rgba([9, 23, 58], 1));
+          ctx.fillStyle = fallback;
+          ctx.fillRect(0, 0, width, height);
+          paintAmbientField();
+        }
+        ctx.save();
+        for (const particle of particles) {
+          particle.y -= particle.drift * (0.55 + particle.depth) * (1 / 60);
+          particle.x += Math.sin(elapsed * 0.11 + particle.phase) * particle.depth * 0.008;
+          if (particle.y < -4) particle.y = height + 4;
+          const twinkle = 0.72 + 0.28 * Math.sin(elapsed * (0.35 + particle.depth) + particle.phase);
+          const colorBand = (particle.hue + elapsed * 0.004) % 1;
+          const c = colorBand < 0.32 ? palette.cyan : colorBand < 0.67 ? palette.milk : palette.gold;
+          ctx.fillStyle = rgba(c, particle.alpha * twinkle * 0.65);
+          ctx.beginPath();
+          ctx.arc(particle.x, particle.y, particle.radius, 0, TAU);
+          ctx.fill();
+        }
+        ctx.restore();
+      }
+
+      function paintField() {
+        const data = fieldImage.data;
+        for (let i = 0; i < field.length; i += 1) {
+          const value = clamp(field[i], 0, 1);
+          const softened = Math.pow(value, 0.48);
+          const x = (i % fieldWidth) * FIELD_SCALE;
+          const y = Math.floor(i / fieldWidth) * FIELD_SCALE;
+          const spectral = spectralColor(x, y, elapsed);
+          const body = mixColor(spectral, palette.milk, clamp(value * 0.58, 0, 0.42));
+          const p = i * 4;
+          data[p] = body[0];
+          data[p + 1] = body[1];
+          data[p + 2] = body[2];
+          data[p + 3] = Math.min(218, softened * 232);
+        }
+        fieldCtx.putImageData(fieldImage, 0, 0);
+
+        // A restrained halo keeps the trail embedded in the medium.
+        ctx.save();
+        ctx.globalCompositeOperation = 'screen';
+        ctx.globalAlpha = 0.28;
+        ctx.filter = 'blur(6px)';
+        ctx.drawImage(fieldCanvas, 0, 0, width, height);
+        ctx.restore();
+
+        // The unblurred pass preserves the branching structure and translucent core.
+        ctx.save();
+        ctx.globalCompositeOperation = 'lighter';
+        ctx.globalAlpha = 0.84;
+        ctx.filter = 'none';
+        ctx.drawImage(fieldCanvas, 0, 0, width, height);
+        ctx.restore();
+      }
+
+      function paintBlooms() {
+        ctx.save();
+        ctx.globalCompositeOperation = 'screen';
+        for (const bloom of blooms) {
+          const progress = clamp(bloom.age / bloom.life, 0, 1);
+          const fade = Math.min(1, bloom.age * 2.2) * (1 - progress);
+          const pulse = 0.8 + Math.sin(elapsed * 1.3 + bloom.pulse) * 0.2;
+          const radius = bloom.size * (0.55 + progress * 1.7) * pulse;
+          const color = spectralColor(bloom.x, bloom.y, elapsed + bloom.pulse);
+          const gradient = ctx.createRadialGradient(bloom.x, bloom.y, 0, bloom.x, bloom.y, radius);
+          gradient.addColorStop(0, rgba(palette.milk, fade * 0.34));
+          gradient.addColorStop(0.18, rgba(color, fade * 0.24));
+          gradient.addColorStop(0.54, rgba(color, fade * 0.075));
+          gradient.addColorStop(1, 'rgba(0,0,0,0)');
+          ctx.fillStyle = gradient;
+          ctx.fillRect(bloom.x - radius, bloom.y - radius, radius * 2, radius * 2);
+          ctx.strokeStyle = rgba(mixColor(color, palette.milk, 0.4), fade * 0.42);
+          ctx.lineWidth = 0.7;
+          ctx.beginPath();
+          ctx.arc(bloom.x, bloom.y, radius * 0.4, bloom.pulse, bloom.pulse + Math.PI * 1.25);
+          ctx.stroke();
+          ctx.strokeStyle = rgba(color, fade * 0.22);
+          ctx.lineWidth = 1.4;
+          ctx.beginPath();
+          ctx.arc(bloom.x, bloom.y, radius * 0.16, bloom.pulse + 1.2, bloom.pulse + 4.9);
+          ctx.stroke();
+        }
+        ctx.restore();
+      }
+
+      function paintAgentHeads() {
+        ctx.save();
+        ctx.globalCompositeOperation = 'screen';
+        for (const agent of agents) {
+          const freshness = 1 - agent.age / agent.life;
+          if (freshness < 0.04) continue;
+          const color = spectralColor(agent.x, agent.y, elapsed + agent.phase);
+          ctx.fillStyle = rgba(mixColor(color, palette.milk, 0.55), 0.28 * freshness);
+          ctx.beginPath();
+          ctx.arc(agent.x, agent.y, 0.85 + freshness * 0.7, 0, TAU);
+          ctx.fill();
+        }
+        ctx.restore();
+      }
+
+      function paintVignette() {
+        const gradient = ctx.createRadialGradient(width * 0.5, height * 0.48, Math.min(width, height) * 0.12, width * 0.5, height * 0.5, Math.max(width, height) * 0.76);
+        gradient.addColorStop(0, 'rgba(0,0,0,0)');
+        gradient.addColorStop(0.72, 'rgba(3,7,24,0.14)');
+        gradient.addColorStop(1, 'rgba(3,6,22,0.56)');
+        ctx.fillStyle = gradient;
+        ctx.fillRect(0, 0, width, height);
+      }
+
+      function render() {
+        const now = performance.now();
+        const dt = Math.min(0.033, (now - lastTime) / 1000 || 0.016);
+        lastTime = now;
+        elapsed += dt;
+
+        if (pointer.down && pointer.hasMoved && elapsed - pointer.lastSeed > 0.13) {
+          spawnSeed(pointer.x, pointer.y);
+          pointer.lastSeed = elapsed;
+        }
+
+        updateField(dt);
+        updateAgents(dt);
+        updateBlooms(dt);
+        updateEchoes(dt);
+        updateCreatorMote(dt);
+        updateLifeFocus(dt);
+        updateSurfaceTouch(dt);
+        renderWebGLSpace();
+        paintOverlay();
+        if (!backgroundOnly) {
+          paintField();
+          paintBlooms();
+          paintAgentHeads();
+        }
+        paintVignette();
+
+        frame += 1;
+        requestAnimationFrame(render);
+      }
+
+      function positionFromEvent(event) {
+        const rect = canvas.getBoundingClientRect();
+        return { x: event.clientX - rect.left, y: event.clientY - rect.top };
+      }
+
+      canvas.addEventListener('pointerdown', (event) => {
+        const point = positionFromEvent(event);
+        pointer.x = point.x;
+        pointer.y = point.y;
+        pointer.down = true;
+        pointer.hasMoved = false;
+        pointer.lastSeed = elapsed;
+        canvas.setPointerCapture(event.pointerId);
+        spawnSeed(pointer.x, pointer.y);
+      });
+
+      canvas.addEventListener('pointermove', (event) => {
+        const point = positionFromEvent(event);
+        const distance = Math.hypot(point.x - pointer.x, point.y - pointer.y);
+        pointer.x = point.x;
+        pointer.y = point.y;
+        if (pointer.down && distance > 2) pointer.hasMoved = true;
+      });
+
+      canvas.addEventListener('pointerup', (event) => {
+        pointer.down = false;
+        pointer.hasMoved = false;
+        try { canvas.releasePointerCapture(event.pointerId); } catch (_) { /* already released */ }
+      });
+
+      canvas.addEventListener('pointercancel', () => {
+        pointer.down = false;
+        pointer.hasMoved = false;
+      });
+
+      window.addEventListener('resize', resize, { passive: true });
+      initWebGLSpace();
+      resize();
+      createParticles();
+      if (backgroundOnly) whisper.style.display = 'none';
+      render();
+    })();
+  </script>
+</body>
+</html>
